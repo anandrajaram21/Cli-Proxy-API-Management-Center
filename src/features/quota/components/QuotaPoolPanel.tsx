@@ -330,13 +330,11 @@ interface PoolProviderCardProps {
   label: string;
 }
 
-const CHART_W = 1000;
-const CHART_H = 210;
-const PAD_L = 44;
-const PAD_R = 14;
-const PAD_T = 24;
-const PAD_B = 26;
-const PLOT_W = CHART_W - PAD_L - PAD_R;
+const CHART_H = 224;
+const PAD_L = 48;
+const PAD_R = 16;
+const PAD_T = 30;
+const PAD_B = 28;
 const PLOT_H = CHART_H - PAD_T - PAD_B;
 
 function PoolProviderCard({
@@ -348,13 +346,31 @@ function PoolProviderCard({
   resolvedTheme,
   label,
 }: PoolProviderCardProps) {
+  const chartWrapRef = useRef<HTMLDivElement>(null);
+  const [chartW, setChartW] = useState(960);
   const [hoverX, setHoverX] = useState<number | null>(null);
+
+  useEffect(() => {
+    const el = chartWrapRef.current;
+    if (!el) return;
+    const update = () => {
+      const next = Math.round(el.getBoundingClientRect().width);
+      if (next > 100) setChartW(next);
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(update);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const plotW = Math.max(100, chartW - PAD_L - PAD_R);
   const accent = PROVIDER_ACCENT[projection.provider] ?? '#a1a1aa';
   const iconSrc = getAuthFileIcon(projection.provider, resolvedTheme);
   const gradId = `pool-grad-${projection.provider}`;
 
   const spanMs = Math.max(1, span.endMs - span.startMs);
-  const xOf = (t: number) => PAD_L + ((t - span.startMs) / spanMs) * PLOT_W;
+  const xOf = (t: number) => PAD_L + ((t - span.startMs) / spanMs) * plotW;
 
   const yMax =
     viewMode === 'remaining'
@@ -408,7 +424,7 @@ function PoolProviderCard({
   const projectedLine = toLinePath(projected);
   const projectedArea = toAreaPath(projected);
 
-  // Day ticks along X axis.
+  // Day ticks along X axis (skip alternate days on narrow viewports so labels never crowd).
   const dayTicks = useMemo(() => {
     const ticks: number[] = [];
     const cursor = new Date(span.startMs);
@@ -420,22 +436,22 @@ function PoolProviderCard({
     return ticks;
   }, [span.startMs, span.endMs]);
 
-  // De-overlap reset annotations horizontally.
+  const dayLabelStep = plotW < 640 ? 2 : 1;
+
+  // De-overlap reset annotations horizontally and place cleanly above the reset peak.
   const visibleResetLabels = useMemo(() => {
     if (viewMode !== 'remaining') return [];
     const placed: { x: number; y: number; text: string }[] = [];
     for (const marker of projection.resetMarkers) {
       if (marker.t < span.startMs || marker.t > span.endMs) continue;
-      const x = PAD_L + ((marker.t - span.startMs) / spanMs) * PLOT_W;
-      const y = Math.max(
-        PAD_T + 10,
-        PAD_T + (1 - Math.min(yMax, Math.max(0, marker.valueAfter)) / yMax) * PLOT_H - 6
-      );
-      if (placed.some((p) => Math.abs(p.x - x) < 46)) continue;
+      const x = PAD_L + ((marker.t - span.startMs) / spanMs) * plotW;
+      const peakY = PAD_T + (1 - Math.min(yMax, Math.max(0, marker.valueAfter)) / yMax) * PLOT_H;
+      const y = Math.max(14, peakY - 9);
+      if (placed.some((p) => Math.abs(p.x - x) < 52)) continue;
       placed.push({ x, y, text: `+${marker.delta}%` });
     }
     return placed;
-  }, [viewMode, projection.resetMarkers, span.startMs, span.endMs, spanMs, yMax]);
+  }, [viewMode, projection.resetMarkers, span.startMs, span.endMs, spanMs, plotW, yMax]);
 
   const nowInSpan = now >= span.startMs && now <= span.endMs;
   const nowX = xOf(now);
@@ -443,8 +459,8 @@ function PoolProviderCard({
   // Hover readout.
   const hoverData = useMemo(() => {
     if (hoverX === null) return null;
-    const clampedX = Math.min(PAD_L + PLOT_W, Math.max(PAD_L, hoverX));
-    const t = span.startMs + ((clampedX - PAD_L) / PLOT_W) * spanMs;
+    const clampedX = Math.min(PAD_L + plotW, Math.max(PAD_L, hoverX));
+    const t = span.startMs + ((clampedX - PAD_L) / plotW) * spanMs;
     const isProjected = t >= now;
     const val = isProjected ? sampleSeriesAt(projected, t) : sampleSeriesAt(recorded, t);
     if (val === null) return null;
@@ -455,7 +471,7 @@ function PoolProviderCard({
       val,
       isProjected,
     };
-  }, [hoverX, span.startMs, spanMs, now, projected, recorded, yMax]);
+  }, [hoverX, span.startMs, spanMs, plotW, now, projected, recorded, yMax]);
 
   const poolEmptyText =
     projection.poolEmptyAtMs !== null
@@ -530,7 +546,7 @@ function PoolProviderCard({
         </div>
       </div>
 
-      <div className={styles.chartWrap}>
+      <div className={styles.chartWrap} ref={chartWrapRef}>
         {hoverData && (
           <div className={styles.tooltip}>
             {formatDayTime(hoverData.t)} ·{' '}
@@ -543,18 +559,19 @@ function PoolProviderCard({
 
         <svg
           className={styles.svg}
-          viewBox={`0 0 ${CHART_W} ${CHART_H}`}
-          preserveAspectRatio="none"
+          width={chartW}
+          height={CHART_H}
+          viewBox={`0 0 ${chartW} ${CHART_H}`}
           onMouseMove={(event) => {
             const rect = event.currentTarget.getBoundingClientRect();
             if (rect.width <= 0) return;
-            setHoverX(((event.clientX - rect.left) / rect.width) * CHART_W);
+            setHoverX(event.clientX - rect.left);
           }}
           onMouseLeave={() => setHoverX(null)}
         >
           <defs>
             <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" stopColor={accent} stopOpacity="0.24" />
+              <stop offset="0%" stopColor={accent} stopOpacity="0.22" />
               <stop offset="100%" stopColor={accent} stopOpacity="0" />
             </linearGradient>
           </defs>
@@ -567,13 +584,13 @@ function PoolProviderCard({
               <g key={frac}>
                 <line
                   x1={PAD_L}
-                  x2={CHART_W - PAD_R}
+                  x2={chartW - PAD_R}
                   y1={y}
                   y2={y}
                   className={styles.gridLine}
                 />
                 <text
-                  x={PAD_L - 8}
+                  x={PAD_L - 10}
                   y={y + 3.5}
                   textAnchor="end"
                   className={styles.axisTickText}
@@ -587,15 +604,14 @@ function PoolProviderCard({
           {/* X-axis day ticks */}
           {dayTicks.map((dayMs, index) => {
             const x = xOf(dayMs);
-            if (x < PAD_L - 2 || x > CHART_W - PAD_R + 2) return null;
-            // Show every day when <= 14 days, skip last if too close to right edge.
-            const showLabel = index % 1 === 0 && x < CHART_W - PAD_R - 18;
+            if (x < PAD_L - 2 || x > chartW - PAD_R + 2) return null;
+            const showLabel = index % dayLabelStep === 0 && x < chartW - PAD_R - 22;
             return (
               <g key={dayMs}>
                 {showLabel && (
                   <text
                     x={x}
-                    y={CHART_H - 6}
+                    y={CHART_H - 7}
                     textAnchor="middle"
                     className={styles.axisTickText}
                   >
@@ -616,7 +632,7 @@ function PoolProviderCard({
               d={recordedLine}
               fill="none"
               stroke={accent}
-              strokeWidth="2"
+              strokeWidth="1.8"
               strokeLinejoin="round"
             />
           )}
@@ -627,8 +643,8 @@ function PoolProviderCard({
               d={projectedLine}
               fill="none"
               stroke={accent}
-              strokeWidth="1.8"
-              strokeDasharray="5 4"
+              strokeWidth="1.6"
+              strokeDasharray="4 4"
               strokeLinejoin="round"
             />
           )}
@@ -639,11 +655,11 @@ function PoolProviderCard({
               <line
                 x1={nowX}
                 x2={nowX}
-                y1={PAD_T}
+                y1={PAD_T - 4}
                 y2={PAD_T + PLOT_H}
                 className={styles.nowLine}
               />
-              <text x={nowX} y={PAD_T - 8} textAnchor="middle" className={styles.nowLabel}>
+              <text x={nowX} y={PAD_T - 12} textAnchor="middle" className={styles.nowLabel}>
                 Now
               </text>
               <circle
@@ -676,26 +692,23 @@ function PoolProviderCard({
           {viewMode === 'remaining' &&
             projection.poolEmptyAtMs !== null &&
             projection.poolEmptyAtMs >= span.startMs &&
-            projection.poolEmptyAtMs <= span.endMs && (
-              <g>
-                <circle
-                  cx={xOf(projection.poolEmptyAtMs)}
-                  cy={yOf(0)}
-                  r="3.5"
-                  fill="#ef4444"
-                />
-                <text
-                  x={Math.min(CHART_W - PAD_R - 4, xOf(projection.poolEmptyAtMs))}
-                  y={yOf(0) - 10}
-                  textAnchor={
-                    xOf(projection.poolEmptyAtMs) > CHART_W - 140 ? 'end' : 'middle'
-                  }
-                  className={styles.emptyCallout}
-                >
-                  Empty {formatDayTime(projection.poolEmptyAtMs)}
-                </text>
-              </g>
-            )}
+            projection.poolEmptyAtMs <= span.endMs && (() => {
+              const ex = xOf(projection.poolEmptyAtMs);
+              const alignEnd = ex > chartW - PAD_R - 130;
+              return (
+                <g>
+                  <circle cx={ex} cy={yOf(0)} r="3.5" fill="#ef4444" />
+                  <text
+                    x={alignEnd ? ex - 8 : ex + 8}
+                    y={yOf(0) - 9}
+                    textAnchor={alignEnd ? 'end' : 'start'}
+                    className={styles.emptyCallout}
+                  >
+                    Empty {formatDayTime(projection.poolEmptyAtMs)}
+                  </text>
+                </g>
+              );
+            })()}
 
           {/* Interactive hover marker */}
           {hoverData && (
