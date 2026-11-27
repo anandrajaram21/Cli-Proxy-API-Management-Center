@@ -1,0 +1,736 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useTranslation } from 'react-i18next';
+import { ProviderArtwork } from '@/components/common/ProviderArtwork';
+import {
+  getAuthFileIcon,
+  getThemeSurfaceIconBackground,
+  getTypeLabel,
+  isThemeSurfaceIconProvider,
+} from '@/features/authFiles/constants';
+import { useNow } from '@/hooks/useNow';
+import type { ResolvedTheme } from '@/types';
+import { getQuotaCacheKey } from '@/utils/quota/identity';
+import { DAY_MS } from '@/utils/time/durations';
+import type { QuotaFileEntry } from '../logic';
+import type { QuotaCardState } from '../providers';
+import type { QuotaProviderType } from '../providers/types';
+import { buildTimelineLane } from '../quotaTimelineModel';
+import {
+  appendPoolHistory,
+  buildPoolProjection,
+  poolSpan,
+  readPoolHistory,
+  sampleSeriesAt,
+  writePoolHistory,
+  type BurnWindowHours,
+  type FutureUsagePreset,
+  type PoolAccount,
+  type PoolHistoryStore,
+  type PoolProjection,
+  type PoolViewMode,
+} from '../quotaPoolModel';
+import styles from './QuotaPoolPanel.module.scss';
+
+const PROVIDER_ACCENT: Record<QuotaProviderType, string> = {
+  claude: '#e07a5f',
+  codex: '#60a5fa',
+  xai: '#a78bfa',
+  antigravity: '#38bdf8',
+  kimi: '#34d399',
+  devin: '#818cf8',
+  meta: '#3b82f6',
+  copilot: '#a1a1aa',
+  plugin: '#a1a1aa',
+};
+
+const PROVIDER_ORDER: QuotaProviderType[] = [
+  'claude',
+  'codex',
+  'xai',
+  'antigravity',
+  'kimi',
+  'devin',
+  'meta',
+  'copilot',
+  'plugin',
+];
+
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+function formatShortDate(ms: number): string {
+  const d = new Date(ms);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+function formatAxisDay(ms: number): string {
+  const d = new Date(ms);
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()}`;
+}
+
+function formatDayTime(ms: number): string {
+  const d = new Date(ms);
+  const hour24 = d.getHours();
+  const suffix = hour24 >= 12 ? 'PM' : 'AM';
+  const hour12 = hour24 % 12 || 12;
+  const mins = String(d.getMinutes()).padStart(2, '0');
+  return `${WEEKDAYS[d.getDay()]} ${hour12}:${mins} ${suffix}`;
+}
+
+function formatDurationShort(ms: number): string {
+  const totalMinutes = Math.max(0, Math.round(ms / 60_000));
+  const days = Math.floor(totalMinutes / (60 * 24));
+  const hours = Math.floor((totalMinutes % (60 * 24)) / 60);
+  const mins = totalMinutes % 60;
+  if (days > 0) return `in ${days}d ${hours}h`;
+  if (hours > 0) return `in ${hours}h ${mins}m`;
+  return `in ${mins}m`;
+}
+
+export interface QuotaPoolPanelProps {
+  entries: QuotaFileEntry[];
+  quotaFor: (entry: QuotaFileEntry) => QuotaCardState | undefined;
+  resolvedTheme: ResolvedTheme;
+  showAccounts: boolean;
+  onToggleAccounts: () => void;
+}
+
+export function QuotaPoolPanel({
+  entries,
+  quotaFor,
+  resolvedTheme,
+  showAccounts,
+  onToggleAccounts,
+}: QuotaPoolPanelProps) {
+  const { t } = useTranslation();
+  const now = useNow(true);
+
+  const [viewMode, setViewMode] = useState<PoolViewMode>('remaining');
+  const [burnWindow, setBurnWindow] = useState<BurnWindowHours>(3);
+  const [futurePreset, setFuturePreset] = useState<FutureUsagePreset>('same');
+  const [offsetDays, setOffsetDays] = useState(0);
+  const [history, setHistory] = useState<PoolHistoryStore>(() => readPoolHistory());
+
+  const span = useMemo(() => poolSpan(offsetDays, now), [offsetDays, now]);
+
+  // Group loaded accounts with numeric remaining quota by provider.
+  const accountsByProvider = useMemo(() => {
+    const map = new Map<QuotaProviderType, PoolAccount[]>();
+    for (const entry of entries) {
+      if (entry.file.disabled) continue;
+      const quota = quotaFor(entry);
+      if (!quota || quota.status !== 'success') continue;
+      const lane = buildTimelineLane({
+        name: getQuotaCacheKey(entry.file),
+        displayName: entry.file.name,
+        provider: entry.type,
+        quota,
+        maxPeriodHours: 14 * 24,
+      });
+      if (lane.remaining === null) continue;
+      const list = map.get(entry.type) ?? [];
+      list.push({
+        id: lane.name,
+        name: lane.displayName,
+        provider: entry.type,
+        remaining: lane.remaining,
+        anchorMs: lane.anchorMs,
+        periodHours: lane.periodHours,
+      });
+      map.set(entry.type, list);
+    }
+    return map;
+  }, [entries, quotaFor]);
+
+  // Record fresh quota snapshots to localStorage whenever loaded totals change.
+  const lastRecordedSigRef = useRef('');
+  useEffect(() => {
+    if (accountsByProvider.size === 0) return;
+    const sig = [...accountsByProvider.entries()]
+      .map(
+        ([provider, list]) =>
+          `${provider}:${list.length}:${Math.round(list.reduce((s, a) => s + a.remaining, 0))}`
+      )
+      .sort()
+      .join('|');
+    if (sig === lastRecordedSigRef.current) return;
+    lastRecordedSigRef.current = sig;
+
+    setHistory((prev) => {
+      let next = prev;
+      for (const [provider, list] of accountsByProvider.entries()) {
+        const total = list.reduce((sum, item) => sum + item.remaining, 0);
+        next = appendPoolHistory(next, provider, total, list.length * 100, Date.now());
+      }
+      if (next !== prev) {
+        writePoolHistory(next);
+      }
+      return next;
+    });
+  }, [accountsByProvider]);
+
+  const projections = useMemo(() => {
+    const out: PoolProjection[] = [];
+    for (const provider of PROVIDER_ORDER) {
+      const accounts = accountsByProvider.get(provider);
+      if (!accounts || accounts.length === 0) continue;
+      out.push(
+        buildPoolProjection(provider, accounts, history[provider] ?? [], {
+          burnWindowHours: burnWindow,
+          futurePreset,
+          now,
+          spanStartMs: span.startMs,
+          spanEndMs: span.endMs,
+        })
+      );
+    }
+    return out;
+  }, [accountsByProvider, history, burnWindow, futurePreset, now, span.startMs, span.endMs]);
+
+  if (projections.length === 0) return null;
+
+  return (
+    <section className={styles.wrapper} aria-label="Pooled quota projection">
+      <div className={styles.controlsBar}>
+        <div className={styles.controlsLeft}>
+          <div className={styles.segment} role="group" aria-label="Chart metric">
+            <button
+              type="button"
+              className={`${styles.segBtn} ${viewMode === 'remaining' ? styles.segBtnActive : ''}`}
+              aria-pressed={viewMode === 'remaining'}
+              onClick={() => setViewMode('remaining')}
+            >
+              Remaining
+            </button>
+            <button
+              type="button"
+              className={`${styles.segBtn} ${viewMode === 'drain' ? styles.segBtnActive : ''}`}
+              aria-pressed={viewMode === 'drain'}
+              onClick={() => setViewMode('drain')}
+            >
+              Drain rate
+            </button>
+          </div>
+
+          <div className={styles.controlGroup}>
+            <span className={styles.controlLabel}>Burn rate</span>
+            <div className={styles.segment} role="group" aria-label="Burn rate window">
+              {([1, 3, 6] as const).map((hours) => (
+                <button
+                  key={hours}
+                  type="button"
+                  className={`${styles.segBtn} ${burnWindow === hours ? styles.segBtnActive : ''}`}
+                  aria-pressed={burnWindow === hours}
+                  onClick={() => setBurnWindow(hours)}
+                >
+                  {hours}h
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className={styles.controlGroup}>
+            <label className={styles.controlLabel} htmlFor="pool-future-usage">
+              Future usage
+            </label>
+            <select
+              id="pool-future-usage"
+              className={styles.nativeSelect}
+              value={futurePreset}
+              onChange={(event) => setFuturePreset(event.target.value as FutureUsagePreset)}
+            >
+              <option value="same">Same as now</option>
+              <option value="half">Half (0.5×)</option>
+              <option value="double">Heavy (2×)</option>
+              <option value="none">Idle (0×)</option>
+            </select>
+          </div>
+
+          <button
+            type="button"
+            className={`${styles.accountsToggle} ${showAccounts ? styles.accountsToggleActive : ''}`}
+            aria-pressed={showAccounts}
+            onClick={onToggleAccounts}
+          >
+            Accounts
+          </button>
+        </div>
+
+        <div className={styles.controlsRight}>
+          <span className={styles.dateRangeText}>
+            {formatShortDate(span.startMs)} to {formatShortDate(span.endMs - DAY_MS)}
+          </span>
+          <div className={styles.dateNav}>
+            <button
+              type="button"
+              className={styles.navBtn}
+              aria-label="Previous week"
+              onClick={() => setOffsetDays((v) => v - 7)}
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              className={styles.navBtn}
+              disabled={offsetDays === 0}
+              onClick={() => setOffsetDays(0)}
+            >
+              Today
+            </button>
+            <button
+              type="button"
+              className={styles.navBtn}
+              aria-label="Next week"
+              onClick={() => setOffsetDays((v) => v + 7)}
+            >
+              ›
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div className={styles.cards}>
+        {projections.map((projection) => (
+          <PoolProviderCard
+            key={projection.provider}
+            projection={projection}
+            span={span}
+            now={now}
+            viewMode={viewMode}
+            burnWindow={burnWindow}
+            resolvedTheme={resolvedTheme}
+            label={getTypeLabel(t, projection.provider)}
+          />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+interface PoolProviderCardProps {
+  projection: PoolProjection;
+  span: { startMs: number; endMs: number };
+  now: number;
+  viewMode: PoolViewMode;
+  burnWindow: BurnWindowHours;
+  resolvedTheme: ResolvedTheme;
+  label: string;
+}
+
+const CHART_W = 1000;
+const CHART_H = 210;
+const PAD_L = 44;
+const PAD_R = 14;
+const PAD_T = 24;
+const PAD_B = 26;
+const PLOT_W = CHART_W - PAD_L - PAD_R;
+const PLOT_H = CHART_H - PAD_T - PAD_B;
+
+function PoolProviderCard({
+  projection,
+  span,
+  now,
+  viewMode,
+  burnWindow,
+  resolvedTheme,
+  label,
+}: PoolProviderCardProps) {
+  const [hoverX, setHoverX] = useState<number | null>(null);
+  const accent = PROVIDER_ACCENT[projection.provider] ?? '#a1a1aa';
+  const iconSrc = getAuthFileIcon(projection.provider, resolvedTheme);
+  const gradId = `pool-grad-${projection.provider}`;
+
+  const spanMs = Math.max(1, span.endMs - span.startMs);
+  const xOf = (t: number) => PAD_L + ((t - span.startMs) / spanMs) * PLOT_W;
+
+  const yMax =
+    viewMode === 'remaining'
+      ? Math.max(100, projection.maxCapacity)
+      : Math.max(
+          5,
+          Math.ceil(
+            Math.max(
+              projection.effectiveBurnPerHour * 1.4,
+              ...projection.recordedDrainPoints.map((p) => p.value * 1.2)
+            ) / 5
+          ) * 5
+        );
+
+  const yOf = (val: number) => PAD_T + (1 - Math.min(yMax, Math.max(0, val)) / yMax) * PLOT_H;
+
+  const recorded =
+    viewMode === 'remaining' ? projection.recordedPoints : projection.recordedDrainPoints;
+  const projected = useMemo(
+    () =>
+      viewMode === 'remaining'
+        ? projection.projectedPoints
+        : [
+            { t: now, value: projection.effectiveBurnPerHour },
+            { t: span.endMs, value: projection.effectiveBurnPerHour },
+          ],
+    [viewMode, projection.projectedPoints, projection.effectiveBurnPerHour, now, span.endMs]
+  );
+
+  const toLinePath = (pts: readonly { t: number; value: number }[]) =>
+    pts
+      .filter((p) => p.t >= span.startMs && p.t <= span.endMs)
+      .map(
+        (p, idx) =>
+          `${idx === 0 ? 'M' : 'L'}${xOf(p.t).toFixed(1)},${yOf(p.value).toFixed(1)}`
+      )
+      .join(' ');
+
+  const toAreaPath = (pts: readonly { t: number; value: number }[]) => {
+    const visible = pts.filter((p) => p.t >= span.startMs && p.t <= span.endMs);
+    if (visible.length < 2) return '';
+    const line = toLinePath(visible);
+    const firstX = xOf(visible[0].t).toFixed(1);
+    const lastX = xOf(visible[visible.length - 1].t).toFixed(1);
+    const baseY = (PAD_T + PLOT_H).toFixed(1);
+    return `${line} L${lastX},${baseY} L${firstX},${baseY} Z`;
+  };
+
+  const recordedLine = toLinePath(recorded);
+  const recordedArea = toAreaPath(recorded);
+  const projectedLine = toLinePath(projected);
+  const projectedArea = toAreaPath(projected);
+
+  // Day ticks along X axis.
+  const dayTicks = useMemo(() => {
+    const ticks: number[] = [];
+    const cursor = new Date(span.startMs);
+    cursor.setHours(0, 0, 0, 0);
+    while (cursor.getTime() < span.endMs) {
+      ticks.push(cursor.getTime());
+      cursor.setDate(cursor.getDate() + 1);
+    }
+    return ticks;
+  }, [span.startMs, span.endMs]);
+
+  // De-overlap reset annotations horizontally.
+  const visibleResetLabels = useMemo(() => {
+    if (viewMode !== 'remaining') return [];
+    const placed: { x: number; y: number; text: string }[] = [];
+    for (const marker of projection.resetMarkers) {
+      if (marker.t < span.startMs || marker.t > span.endMs) continue;
+      const x = PAD_L + ((marker.t - span.startMs) / spanMs) * PLOT_W;
+      const y = Math.max(
+        PAD_T + 10,
+        PAD_T + (1 - Math.min(yMax, Math.max(0, marker.valueAfter)) / yMax) * PLOT_H - 6
+      );
+      if (placed.some((p) => Math.abs(p.x - x) < 46)) continue;
+      placed.push({ x, y, text: `+${marker.delta}%` });
+    }
+    return placed;
+  }, [viewMode, projection.resetMarkers, span.startMs, span.endMs, spanMs, yMax]);
+
+  const nowInSpan = now >= span.startMs && now <= span.endMs;
+  const nowX = xOf(now);
+
+  // Hover readout.
+  const hoverData = useMemo(() => {
+    if (hoverX === null) return null;
+    const clampedX = Math.min(PAD_L + PLOT_W, Math.max(PAD_L, hoverX));
+    const t = span.startMs + ((clampedX - PAD_L) / PLOT_W) * spanMs;
+    const isProjected = t >= now;
+    const val = isProjected ? sampleSeriesAt(projected, t) : sampleSeriesAt(recorded, t);
+    if (val === null) return null;
+    return {
+      x: clampedX,
+      y: PAD_T + (1 - Math.min(yMax, Math.max(0, val)) / yMax) * PLOT_H,
+      t,
+      val,
+      isProjected,
+    };
+  }, [hoverX, span.startMs, spanMs, now, projected, recorded, yMax]);
+
+  const poolEmptyText =
+    projection.poolEmptyAtMs !== null
+      ? formatDayTime(projection.poolEmptyAtMs)
+      : projection.effectiveBurnPerHour <= 0.01
+        ? 'No burn'
+        : `Not by ${formatShortDate(span.endMs - DAY_MS)}`;
+
+  const firstEmptyText =
+    projection.firstEmptyAtMs !== null && projection.firstEmptyAtMs > now
+      ? formatDurationShort(projection.firstEmptyAtMs - now)
+      : projection.firstEmptyAtMs !== null
+        ? 'Now'
+        : '—';
+
+  const nextResetText = projection.nextReset
+    ? `+${projection.nextReset.delta}% ${formatDayTime(projection.nextReset.t)}`
+    : '—';
+
+  const burnLabel = projection.burn.estimated ? 'Est. burn' : `Burn, last ${burnWindow}h`;
+
+  return (
+    <article className={styles.poolCard}>
+      <div className={styles.cardHeader}>
+        <div className={styles.heroBlock}>
+          <div className={styles.providerRow}>
+            <span
+              className={styles.providerIconWrap}
+              style={
+                isThemeSurfaceIconProvider(projection.provider)
+                  ? { background: getThemeSurfaceIconBackground(resolvedTheme) }
+                  : undefined
+              }
+            >
+              <ProviderArtwork
+                provider={projection.provider}
+                src={iconSrc}
+                className={styles.providerIcon}
+              >
+                <span>{label.slice(0, 1).toUpperCase()}</span>
+              </ProviderArtwork>
+            </span>
+            <span>{label}</span>
+            <span className={styles.accountCount}>
+              {projection.accounts.length}{' '}
+              {projection.accounts.length === 1 ? 'account' : 'accounts'}
+            </span>
+          </div>
+          <div className={styles.heroNumberRow}>
+            <span className={styles.heroPercent}>{Math.round(projection.currentRemaining)}%</span>
+            <span className={styles.heroSub}>of {projection.maxCapacity}%</span>
+          </div>
+        </div>
+
+        <div className={styles.statsGrid}>
+          <div className={styles.statItem}>
+            <span className={styles.statLabel}>Pool empty</span>
+            <span className={styles.statValue}>{poolEmptyText}</span>
+          </div>
+          <div className={styles.statItem}>
+            <span className={styles.statLabel}>First empty</span>
+            <span className={`${styles.statValue} ${styles.statValueMuted}`}>{firstEmptyText}</span>
+          </div>
+          <div className={styles.statItem}>
+            <span className={styles.statLabel}>Next reset</span>
+            <span className={styles.statValue}>{nextResetText}</span>
+          </div>
+          <div className={styles.statItem}>
+            <span className={styles.statLabel}>{burnLabel}</span>
+            <span className={styles.statValue}>{projection.effectiveBurnPerHour.toFixed(1)}%/h</span>
+          </div>
+        </div>
+      </div>
+
+      <div className={styles.chartWrap}>
+        {hoverData && (
+          <div className={styles.tooltip}>
+            {formatDayTime(hoverData.t)} ·{' '}
+            {viewMode === 'remaining'
+              ? `${Math.round(hoverData.val)}% left`
+              : `${hoverData.val.toFixed(1)}%/h`}{' '}
+            · {hoverData.isProjected ? 'Projected' : 'Recorded'}
+          </div>
+        )}
+
+        <svg
+          className={styles.svg}
+          viewBox={`0 0 ${CHART_W} ${CHART_H}`}
+          preserveAspectRatio="none"
+          onMouseMove={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            setHoverX(((event.clientX - rect.left) / rect.width) * CHART_W);
+          }}
+          onMouseLeave={() => setHoverX(null)}
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={accent} stopOpacity="0.24" />
+              <stop offset="100%" stopColor={accent} stopOpacity="0" />
+            </linearGradient>
+          </defs>
+
+          {/* Horizontal gridlines: 0%, 50%, 100% */}
+          {[0, 0.5, 1].map((frac) => {
+            const val = Math.round(yMax * frac);
+            const y = yOf(val);
+            return (
+              <g key={frac}>
+                <line
+                  x1={PAD_L}
+                  x2={CHART_W - PAD_R}
+                  y1={y}
+                  y2={y}
+                  className={styles.gridLine}
+                />
+                <text
+                  x={PAD_L - 8}
+                  y={y + 3.5}
+                  textAnchor="end"
+                  className={styles.axisTickText}
+                >
+                  {viewMode === 'remaining' ? `${val}%` : `${val}/h`}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* X-axis day ticks */}
+          {dayTicks.map((dayMs, index) => {
+            const x = xOf(dayMs);
+            if (x < PAD_L - 2 || x > CHART_W - PAD_R + 2) return null;
+            // Show every day when <= 14 days, skip last if too close to right edge.
+            const showLabel = index % 1 === 0 && x < CHART_W - PAD_R - 18;
+            return (
+              <g key={dayMs}>
+                {showLabel && (
+                  <text
+                    x={x}
+                    y={CHART_H - 6}
+                    textAnchor="middle"
+                    className={styles.axisTickText}
+                  >
+                    {formatAxisDay(dayMs)}
+                  </text>
+                )}
+              </g>
+            );
+          })}
+
+          {/* Area fills */}
+          {recordedArea && <path d={recordedArea} fill={`url(#${gradId})`} />}
+          {projectedArea && <path d={projectedArea} fill={`url(#${gradId})`} opacity="0.65" />}
+
+          {/* Recorded solid line */}
+          {recordedLine && (
+            <path
+              d={recordedLine}
+              fill="none"
+              stroke={accent}
+              strokeWidth="2"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* Projected dashed line */}
+          {projectedLine && (
+            <path
+              d={projectedLine}
+              fill="none"
+              stroke={accent}
+              strokeWidth="1.8"
+              strokeDasharray="5 4"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* Current moment marker */}
+          {nowInSpan && (
+            <g>
+              <line
+                x1={nowX}
+                x2={nowX}
+                y1={PAD_T}
+                y2={PAD_T + PLOT_H}
+                className={styles.nowLine}
+              />
+              <text x={nowX} y={PAD_T - 8} textAnchor="middle" className={styles.nowLabel}>
+                Now
+              </text>
+              <circle
+                cx={nowX}
+                cy={yOf(
+                  viewMode === 'remaining'
+                    ? projection.currentRemaining
+                    : projection.effectiveBurnPerHour
+                )}
+                r="3.2"
+                fill={accent}
+              />
+            </g>
+          )}
+
+          {/* Reset jump annotations */}
+          {visibleResetLabels.map((item) => (
+            <text
+              key={`${item.x}-${item.text}`}
+              x={item.x}
+              y={item.y}
+              textAnchor="middle"
+              className={styles.resetLabel}
+            >
+              {item.text}
+            </text>
+          ))}
+
+          {/* Pool empty callout */}
+          {viewMode === 'remaining' &&
+            projection.poolEmptyAtMs !== null &&
+            projection.poolEmptyAtMs >= span.startMs &&
+            projection.poolEmptyAtMs <= span.endMs && (
+              <g>
+                <circle
+                  cx={xOf(projection.poolEmptyAtMs)}
+                  cy={yOf(0)}
+                  r="3.5"
+                  fill="#ef4444"
+                />
+                <text
+                  x={Math.min(CHART_W - PAD_R - 4, xOf(projection.poolEmptyAtMs))}
+                  y={yOf(0) - 10}
+                  textAnchor={
+                    xOf(projection.poolEmptyAtMs) > CHART_W - 140 ? 'end' : 'middle'
+                  }
+                  className={styles.emptyCallout}
+                >
+                  Empty {formatDayTime(projection.poolEmptyAtMs)}
+                </text>
+              </g>
+            )}
+
+          {/* Interactive hover marker */}
+          {hoverData && (
+            <g>
+              <line
+                x1={hoverData.x}
+                x2={hoverData.x}
+                y1={PAD_T}
+                y2={PAD_T + PLOT_H}
+                className={styles.hoverLine}
+              />
+              <circle
+                cx={hoverData.x}
+                cy={hoverData.y}
+                r="4"
+                fill={accent}
+                stroke="var(--bg-primary)"
+                strokeWidth="1.5"
+              />
+            </g>
+          )}
+        </svg>
+      </div>
+
+      <div className={styles.legend}>
+        <span>Pool</span>
+        <span className={styles.legendItem}>
+          <span className={styles.legendSolid} style={{ background: accent }} />
+          Recorded
+        </span>
+        <span className={styles.legendItem}>
+          <span className={styles.legendDashed} style={{ borderColor: accent }} />
+          Projected
+        </span>
+      </div>
+    </article>
+  );
+}
