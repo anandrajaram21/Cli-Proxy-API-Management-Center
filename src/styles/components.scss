@@ -74,12 +74,16 @@
 
 [data-theme='dark'] {
   .btn {
-    color: #fff;
+    color: var(--text-primary);
+  }
+
+  .btn.btn-primary {
+    color: var(--primary-contrast);
   }
 
   .btn.btn-secondary,
   .btn.btn-ghost {
-    color: #fff;
+    color: var(--text-primary);
   }
 }
 
