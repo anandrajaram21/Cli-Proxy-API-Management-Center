@@ -4,6 +4,7 @@ import {
   appendPoolHistory,
   buildPoolProjection,
   computeBurnRate,
+  poolSpan,
   sampleSeriesAt,
   type PoolAccount,
 } from '@/features/quota/quotaPoolModel';
@@ -109,5 +110,65 @@ describe('quotaPoolModel', () => {
     ];
     expect(sampleSeriesAt(pts, 5)).toBe(75);
     expect(sampleSeriesAt(pts, -1)).toBeNull();
+  });
+
+  test('poolSpan session mode covers 12h back to 24h ahead on the hour and shifts by offset', () => {
+    const now = new Date(2026, 10, 27, 14, 37, 12).getTime();
+    const hourStart = new Date(2026, 10, 27, 14, 0, 0).getTime();
+
+    const span = poolSpan(0, now, 'session');
+    expect(span.startMs).toBe(hourStart - 12 * HOUR_MS);
+    expect(span.endMs - span.startMs).toBe(36 * HOUR_MS);
+
+    const earlier = poolSpan(-12 * HOUR_MS, now, 'session');
+    expect(earlier.startMs).toBe(span.startMs - 12 * HOUR_MS);
+  });
+
+  test('poolSpan defaults to the 14-day weekly span', () => {
+    const now = new Date(2026, 10, 27, 14, 37, 12).getTime();
+    const span = poolSpan(0, now);
+    expect(span.startMs).toBe(new Date(2026, 10, 24, 0, 0, 0).getTime());
+    expect(span).toEqual(poolSpan(0, now, 'weekly'));
+  });
+
+  test('buildPoolProjection repeats 5h session resets and clusters them by resetClusterMs', () => {
+    const accounts: PoolAccount[] = [
+      {
+        id: 'a',
+        name: 'a',
+        provider: 'claude',
+        remaining: 40,
+        anchorMs: NOW + 1 * HOUR_MS,
+        periodHours: 5,
+      },
+      {
+        id: 'b',
+        name: 'b',
+        provider: 'claude',
+        remaining: 80,
+        anchorMs: NOW + 2 * HOUR_MS,
+        periodHours: 5,
+      },
+    ];
+
+    const options = {
+      burnWindowHours: 3 as const,
+      futurePreset: 'none' as const,
+      now: NOW,
+      spanStartMs: NOW - 12 * HOUR_MS,
+      spanEndMs: NOW + 24 * HOUR_MS,
+    };
+
+    const separate = buildPoolProjection('claude', accounts, [], {
+      ...options,
+      resetClusterMs: 30 * 60_000,
+    });
+    expect(separate.nextReset).toEqual({ t: NOW + 1 * HOUR_MS, delta: 60 });
+    // Account a resets at +1h only (idle afterwards), b at +2h only.
+    expect(separate.resetMarkers.map((m) => m.t)).toEqual([NOW + 1 * HOUR_MS, NOW + 2 * HOUR_MS]);
+
+    const merged = buildPoolProjection('claude', accounts, [], options);
+    expect(merged.resetMarkers).toHaveLength(1);
+    expect(merged.resetMarkers[0].delta).toBe(80);
   });
 });

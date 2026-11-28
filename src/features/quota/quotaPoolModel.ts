@@ -10,6 +10,8 @@ import { DAY_MS, HOUR_MS } from '@/utils/time/durations';
 import type { QuotaProviderType } from './providers/types';
 
 export type PoolViewMode = 'remaining' | 'drain';
+/** Which quota window the pool aggregates: the weekly window or the 5-hour session window. */
+export type PoolWindowMode = 'weekly' | 'session';
 export type BurnWindowHours = 1 | 3 | 6;
 export type FutureUsagePreset = 'same' | 'half' | 'double' | 'none';
 
@@ -74,13 +76,43 @@ export interface PoolProjection {
   nextReset: { t: number; delta: number } | null;
 }
 
-const HISTORY_STORAGE_KEY = 'cpa_quota_pool_history_v1';
+const HISTORY_STORAGE_KEYS: Record<PoolWindowMode, string> = {
+  weekly: 'cpa_quota_pool_history_v1',
+  session: 'cpa_quota_pool_session_history_v1',
+};
+
+export const SESSION_WINDOW_HOURS = 5;
+/** Largest window period each mode aggregates. */
+export const POOL_MAX_PERIOD_HOURS: Record<PoolWindowMode, number> = {
+  weekly: 14 * 24,
+  session: SESSION_WINDOW_HOURS,
+};
+/** How far one press of the previous/next buttons moves the session span. */
+export const SESSION_NAV_STEP_MS = 12 * HOUR_MS;
+
+const SESSION_SPAN_BEFORE_MS = 12 * HOUR_MS;
+const SESSION_SPAN_MS = 36 * HOUR_MS;
 const HISTORY_RETENTION_MS = 14 * DAY_MS;
 const MIN_RECORD_INTERVAL_MS = 5 * 60 * 1000;
 const MAX_POINTS_PER_PROVIDER = 500;
 const EPS = 1e-4;
 
-export function poolSpan(offsetDays: number, now: number): { startMs: number; endMs: number } {
+/**
+ * Visible chart span. Weekly: 14 days starting 3 days back, offset in whole days.
+ * Session: 36 hours starting 12 hours back (on the hour), offset in milliseconds.
+ */
+export function poolSpan(
+  offset: number,
+  now: number,
+  mode: PoolWindowMode = 'weekly'
+): { startMs: number; endMs: number } {
+  if (mode === 'session') {
+    const start = new Date(now);
+    start.setMinutes(0, 0, 0);
+    const startMs = start.getTime() - SESSION_SPAN_BEFORE_MS + offset;
+    return { startMs, endMs: startMs + SESSION_SPAN_MS };
+  }
+  const offsetDays = offset;
   const start = new Date(now);
   start.setHours(0, 0, 0, 0);
   start.setDate(start.getDate() - 3 + offsetDays);
@@ -90,10 +122,10 @@ export function poolSpan(offsetDays: number, now: number): { startMs: number; en
   return { startMs, endMs: end.getTime() };
 }
 
-export function readPoolHistory(): PoolHistoryStore {
+export function readPoolHistory(mode: PoolWindowMode = 'weekly'): PoolHistoryStore {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return {};
-    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+    const raw = window.localStorage.getItem(HISTORY_STORAGE_KEYS[mode]);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object') return {};
@@ -103,10 +135,10 @@ export function readPoolHistory(): PoolHistoryStore {
   }
 }
 
-export function writePoolHistory(store: PoolHistoryStore): void {
+export function writePoolHistory(store: PoolHistoryStore, mode: PoolWindowMode = 'weekly'): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    window.localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(store));
+    window.localStorage.setItem(HISTORY_STORAGE_KEYS[mode], JSON.stringify(store));
   } catch {
     // Ignore storage quota / private-mode errors.
   }
@@ -140,10 +172,9 @@ export function appendPoolHistory(
     return store;
   }
 
-  const nextList = [
-    ...existing,
-    { t: now, remaining: roundedRemaining, capacity },
-  ].slice(-MAX_POINTS_PER_PROVIDER);
+  const nextList = [...existing, { t: now, remaining: roundedRemaining, capacity }].slice(
+    -MAX_POINTS_PER_PROVIDER
+  );
 
   return {
     ...store,
@@ -194,7 +225,11 @@ export function computeBurnRate(
   let estimatedRate = 0;
   for (const account of accounts) {
     const used = Math.max(0, 100 - account.remaining);
-    if (used <= 0 || account.anchorMs === null || !(account.periodHours && account.periodHours > 0)) {
+    if (
+      used <= 0 ||
+      account.anchorMs === null ||
+      !(account.periodHours && account.periodHours > 0)
+    ) {
       continue;
     }
     const periodMs = account.periodHours * HOUR_MS;
@@ -229,13 +264,19 @@ export function buildPoolProjection(
     now: number;
     spanStartMs: number;
     spanEndMs: number;
+    /** Resets this close together are merged into one marker. Defaults to 2 hours. */
+    resetClusterMs?: number;
   }
 ): PoolProjection {
   const { burnWindowHours, futurePreset, now, spanStartMs, spanEndMs } = options;
+  const clusterMs = options.resetClusterMs ?? 2 * HOUR_MS;
   const maxCapacity = accounts.length * 100;
   const currentRemaining = accounts.reduce((sum, item) => sum + item.remaining, 0);
   const burn = computeBurnRate(accounts, history, burnWindowHours, now);
-  const effectiveBurnPerHour = Math.max(0, burn.ratePerHour * FUTURE_USAGE_MULTIPLIER[futurePreset]);
+  const effectiveBurnPerHour = Math.max(
+    0,
+    burn.ratePerHour * FUTURE_USAGE_MULTIPLIER[futurePreset]
+  );
 
   // Recorded history inside visible span up to `now`.
   const recordedPoints: SeriesPoint[] = history
@@ -365,11 +406,11 @@ export function buildPoolProjection(
     }
   }
 
-  // Cluster resets occurring within 2 hours so labels stay crisp (+200% instead of overlapping +100%s).
+  // Cluster nearby resets so labels stay crisp (+200% instead of overlapping +100%s).
   const resetMarkers: ResetMarker[] = [];
   for (const marker of rawResets) {
     const prev = resetMarkers[resetMarkers.length - 1];
-    if (prev && marker.t - prev.t <= 2 * HOUR_MS) {
+    if (prev && marker.t - prev.t <= clusterMs) {
       prev.delta += marker.delta;
       prev.valueAfter = Math.max(prev.valueAfter, marker.valueAfter);
     } else {
@@ -384,10 +425,10 @@ export function buildPoolProjection(
     for (const account of accounts) {
       if (account.anchorMs === null || !(account.periodHours && account.periodHours > 0)) continue;
       const t = nextResetAfter(account.anchorMs, account.periodHours * HOUR_MS, now);
-      if (t < soonest - 2 * HOUR_MS) {
+      if (t < soonest - clusterMs) {
         soonest = t;
         countAtSoonest = 1;
-      } else if (Math.abs(t - soonest) <= 2 * HOUR_MS) {
+      } else if (Math.abs(t - soonest) <= clusterMs) {
         countAtSoonest += 1;
       }
     }
