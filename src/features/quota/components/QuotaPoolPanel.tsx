@@ -10,7 +10,7 @@ import {
 import { useNow } from '@/hooks/useNow';
 import type { ResolvedTheme } from '@/types';
 import { getQuotaCacheKey } from '@/utils/quota/identity';
-import { DAY_MS } from '@/utils/time/durations';
+import { DAY_MS, HOUR_MS } from '@/utils/time/durations';
 import type { QuotaFileEntry } from '../logic';
 import type { QuotaCardState } from '../providers';
 import type { QuotaProviderType } from '../providers/types';
@@ -18,9 +18,12 @@ import { buildTimelineLane } from '../quotaTimelineModel';
 import {
   appendPoolHistory,
   buildPoolProjection,
+  POOL_MAX_PERIOD_HOURS,
   poolSpan,
   readPoolHistory,
   sampleSeriesAt,
+  SESSION_NAV_STEP_MS,
+  SESSION_WINDOW_HOURS,
   writePoolHistory,
   type BurnWindowHours,
   type FutureUsagePreset,
@@ -28,6 +31,7 @@ import {
   type PoolHistoryStore,
   type PoolProjection,
   type PoolViewMode,
+  type PoolWindowMode,
 } from '../quotaPoolModel';
 import styles from './QuotaPoolPanel.module.scss';
 
@@ -90,6 +94,26 @@ function formatDayTime(ms: number): string {
   return `${WEEKDAYS[d.getDay()]} ${hour12}:${mins} ${suffix}`;
 }
 
+function formatAxisHour(ms: number): string {
+  const d = new Date(ms);
+  const hour24 = d.getHours();
+  if (hour24 === 0) return `${WEEKDAYS[d.getDay()]} ${d.getDate()}`;
+  const suffix = hour24 >= 12 ? 'PM' : 'AM';
+  return `${hour24 % 12 || 12} ${suffix}`;
+}
+
+const WINDOW_MODES: readonly PoolWindowMode[] = ['weekly', 'session'];
+const WINDOW_MODE_LABEL: Record<PoolWindowMode, string> = {
+  weekly: 'Weekly',
+  session: `${SESSION_WINDOW_HOURS}h`,
+};
+
+type PoolAccountsByProvider = Map<QuotaProviderType, PoolAccount[]>;
+
+function readHistories(): Record<PoolWindowMode, PoolHistoryStore> {
+  return { weekly: readPoolHistory('weekly'), session: readPoolHistory('session') };
+}
+
 function formatDurationShort(ms: number): string {
   const totalMinutes = Math.max(0, Math.round(ms / 60_000));
   const days = Math.floor(totalMinutes / (60 * 24));
@@ -119,71 +143,91 @@ export function QuotaPoolPanel({
   const now = useNow(true);
 
   const [viewMode, setViewMode] = useState<PoolViewMode>('remaining');
+  const [windowMode, setWindowMode] = useState<PoolWindowMode>('weekly');
   const [burnWindow, setBurnWindow] = useState<BurnWindowHours>(3);
   const [futurePreset, setFuturePreset] = useState<FutureUsagePreset>('same');
-  const [offsetDays, setOffsetDays] = useState(0);
-  const [history, setHistory] = useState<PoolHistoryStore>(() => readPoolHistory());
+  // Weekly: whole days. Session: milliseconds. Reset whenever the window mode changes.
+  const [offset, setOffset] = useState(0);
+  const [histories, setHistories] = useState(readHistories);
 
-  const span = useMemo(() => poolSpan(offsetDays, now), [offsetDays, now]);
+  const span = useMemo(() => poolSpan(offset, now, windowMode), [offset, now, windowMode]);
+  const navStep = windowMode === 'weekly' ? 7 : SESSION_NAV_STEP_MS;
 
-  // Group loaded accounts with numeric remaining quota by provider.
-  const accountsByProvider = useMemo(() => {
-    const map = new Map<QuotaProviderType, PoolAccount[]>();
+  // Group loaded accounts with numeric remaining quota by provider, once per window mode.
+  // Both are always built so each mode keeps recording history while the other is shown.
+  const accountsByMode = useMemo(() => {
+    const out: Record<PoolWindowMode, PoolAccountsByProvider> = {
+      weekly: new Map(),
+      session: new Map(),
+    };
     for (const entry of entries) {
       if (entry.file.disabled) continue;
       const quota = quotaFor(entry);
       if (!quota || quota.status !== 'success') continue;
-      const lane = buildTimelineLane({
-        name: getQuotaCacheKey(entry.file),
-        displayName: entry.file.name,
-        provider: entry.type,
-        quota,
-        maxPeriodHours: 14 * 24,
-      });
-      if (lane.remaining === null) continue;
-      const list = map.get(entry.type) ?? [];
-      list.push({
-        id: lane.name,
-        name: lane.displayName,
-        provider: entry.type,
-        remaining: lane.remaining,
-        anchorMs: lane.anchorMs,
-        periodHours: lane.periodHours,
-      });
-      map.set(entry.type, list);
+      for (const mode of WINDOW_MODES) {
+        const lane = buildTimelineLane({
+          name: getQuotaCacheKey(entry.file),
+          displayName: entry.file.name,
+          provider: entry.type,
+          quota,
+          maxPeriodHours: POOL_MAX_PERIOD_HOURS[mode],
+        });
+        if (lane.remaining === null) continue;
+        // Lanes fall back to a longer window when no 5h one exists; keep those out of the 5h pool.
+        if (mode === 'session' && lane.periodHours !== SESSION_WINDOW_HOURS) continue;
+        const map = out[mode];
+        const list = map.get(entry.type) ?? [];
+        list.push({
+          id: lane.name,
+          name: lane.displayName,
+          provider: entry.type,
+          remaining: lane.remaining,
+          anchorMs: lane.anchorMs,
+          periodHours: lane.periodHours,
+        });
+        map.set(entry.type, list);
+      }
     }
-    return map;
+    return out;
   }, [entries, quotaFor]);
 
   // Record fresh quota snapshots to localStorage whenever loaded totals change.
   const lastRecordedSigRef = useRef('');
   useEffect(() => {
-    if (accountsByProvider.size === 0) return;
-    const sig = [...accountsByProvider.entries()]
-      .map(
-        ([provider, list]) =>
-          `${provider}:${list.length}:${Math.round(list.reduce((s, a) => s + a.remaining, 0))}`
-      )
-      .sort()
-      .join('|');
-    if (sig === lastRecordedSigRef.current) return;
+    const sig = WINDOW_MODES.map((mode) =>
+      [...accountsByMode[mode].entries()]
+        .map(
+          ([provider, list]) =>
+            `${mode}:${provider}:${list.length}:${Math.round(list.reduce((s, a) => s + a.remaining, 0))}`
+        )
+        .sort()
+        .join('|')
+    ).join('||');
+    if (sig === '||' || sig === lastRecordedSigRef.current) return;
     lastRecordedSigRef.current = sig;
 
-    setHistory((prev) => {
+    setHistories((prev) => {
       let next = prev;
-      for (const [provider, list] of accountsByProvider.entries()) {
-        const total = list.reduce((sum, item) => sum + item.remaining, 0);
-        next = appendPoolHistory(next, provider, total, list.length * 100, Date.now());
-      }
-      if (next !== prev) {
-        writePoolHistory(next);
+      const recordedAt = Date.now();
+      for (const mode of WINDOW_MODES) {
+        let store = prev[mode];
+        for (const [provider, list] of accountsByMode[mode].entries()) {
+          const total = list.reduce((sum, item) => sum + item.remaining, 0);
+          store = appendPoolHistory(store, provider, total, list.length * 100, recordedAt);
+        }
+        if (store !== prev[mode]) {
+          writePoolHistory(store, mode);
+          next = { ...next, [mode]: store };
+        }
       }
       return next;
     });
-  }, [accountsByProvider]);
+  }, [accountsByMode]);
 
   const projections = useMemo(() => {
     const out: PoolProjection[] = [];
+    const accountsByProvider = accountsByMode[windowMode];
+    const history = histories[windowMode];
     for (const provider of PROVIDER_ORDER) {
       const accounts = accountsByProvider.get(provider);
       if (!accounts || accounts.length === 0) continue;
@@ -194,18 +238,47 @@ export function QuotaPoolPanel({
           now,
           spanStartMs: span.startMs,
           spanEndMs: span.endMs,
+          resetClusterMs: windowMode === 'session' ? 30 * 60_000 : 2 * HOUR_MS,
         })
       );
     }
     return out;
-  }, [accountsByProvider, history, burnWindow, futurePreset, now, span.startMs, span.endMs]);
+  }, [
+    accountsByMode,
+    windowMode,
+    histories,
+    burnWindow,
+    futurePreset,
+    now,
+    span.startMs,
+    span.endMs,
+  ]);
 
-  if (projections.length === 0) return null;
+  const hasAnyAccounts = accountsByMode.weekly.size > 0 || accountsByMode.session.size > 0;
+
+  if (!hasAnyAccounts) return null;
 
   return (
     <section className={styles.wrapper} aria-label="Pooled quota projection">
       <div className={styles.controlsBar}>
         <div className={styles.controlsLeft}>
+          <div className={styles.segment} role="group" aria-label="Quota window">
+            {WINDOW_MODES.map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={`${styles.segBtn} ${windowMode === mode ? styles.segBtnActive : ''}`}
+                aria-pressed={windowMode === mode}
+                onClick={() => {
+                  setWindowMode(mode);
+                  setOffset(0);
+                }}
+              >
+                {WINDOW_MODE_LABEL[mode]}
+              </button>
+            ))}
+          </div>
+
           <div className={styles.segment} role="group" aria-label="Chart metric">
             <button
               type="button"
@@ -271,30 +344,32 @@ export function QuotaPoolPanel({
 
         <div className={styles.controlsRight}>
           <span className={styles.dateRangeText}>
-            {formatShortDate(span.startMs)} to {formatShortDate(span.endMs - DAY_MS)}
+            {windowMode === 'session'
+              ? `${formatDayTime(span.startMs)} to ${formatDayTime(span.endMs)}`
+              : `${formatShortDate(span.startMs)} to ${formatShortDate(span.endMs - DAY_MS)}`}
           </span>
           <div className={styles.dateNav}>
             <button
               type="button"
               className={styles.navBtn}
-              aria-label="Previous week"
-              onClick={() => setOffsetDays((v) => v - 7)}
+              aria-label={windowMode === 'session' ? 'Previous 12 hours' : 'Previous week'}
+              onClick={() => setOffset((v) => v - navStep)}
             >
               ‹
             </button>
             <button
               type="button"
               className={styles.navBtn}
-              disabled={offsetDays === 0}
-              onClick={() => setOffsetDays(0)}
+              disabled={offset === 0}
+              onClick={() => setOffset(0)}
             >
-              Today
+              {windowMode === 'session' ? 'Now' : 'Today'}
             </button>
             <button
               type="button"
               className={styles.navBtn}
-              aria-label="Next week"
-              onClick={() => setOffsetDays((v) => v + 7)}
+              aria-label={windowMode === 'session' ? 'Next 12 hours' : 'Next week'}
+              onClick={() => setOffset((v) => v + navStep)}
             >
               ›
             </button>
@@ -303,12 +378,18 @@ export function QuotaPoolPanel({
       </div>
 
       <div className={styles.cards}>
+        {projections.length === 0 && windowMode === 'session' && (
+          <p className={styles.emptyNote}>
+            No credentials report a {SESSION_WINDOW_HOURS}-hour window.
+          </p>
+        )}
         {projections.map((projection) => (
           <PoolProviderCard
             key={projection.provider}
             projection={projection}
             span={span}
             now={now}
+            windowMode={windowMode}
             viewMode={viewMode}
             burnWindow={burnWindow}
             resolvedTheme={resolvedTheme}
@@ -324,6 +405,7 @@ interface PoolProviderCardProps {
   projection: PoolProjection;
   span: { startMs: number; endMs: number };
   now: number;
+  windowMode: PoolWindowMode;
   viewMode: PoolViewMode;
   burnWindow: BurnWindowHours;
   resolvedTheme: ResolvedTheme;
@@ -341,6 +423,7 @@ function PoolProviderCard({
   projection,
   span,
   now,
+  windowMode,
   viewMode,
   burnWindow,
   resolvedTheme,
@@ -403,10 +486,7 @@ function PoolProviderCard({
   const toLinePath = (pts: readonly { t: number; value: number }[]) =>
     pts
       .filter((p) => p.t >= span.startMs && p.t <= span.endMs)
-      .map(
-        (p, idx) =>
-          `${idx === 0 ? 'M' : 'L'}${xOf(p.t).toFixed(1)},${yOf(p.value).toFixed(1)}`
-      )
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${xOf(p.t).toFixed(1)},${yOf(p.value).toFixed(1)}`)
       .join(' ');
 
   const toAreaPath = (pts: readonly { t: number; value: number }[]) => {
@@ -424,19 +504,30 @@ function PoolProviderCard({
   const projectedLine = toLinePath(projected);
   const projectedArea = toAreaPath(projected);
 
-  // Day ticks along X axis (skip alternate days on narrow viewports so labels never crowd).
+  // X axis ticks: days in the weekly view, every 3 hours in the 5h view
+  // (skip alternate ticks on narrow viewports so labels never crowd).
   const dayTicks = useMemo(() => {
     const ticks: number[] = [];
     const cursor = new Date(span.startMs);
+    if (windowMode === 'session') {
+      cursor.setMinutes(0, 0, 0);
+      while (cursor.getHours() % 3 !== 0) cursor.setHours(cursor.getHours() + 1);
+      while (cursor.getTime() < span.endMs) {
+        ticks.push(cursor.getTime());
+        cursor.setHours(cursor.getHours() + 3);
+      }
+      return ticks;
+    }
     cursor.setHours(0, 0, 0, 0);
     while (cursor.getTime() < span.endMs) {
       ticks.push(cursor.getTime());
       cursor.setDate(cursor.getDate() + 1);
     }
     return ticks;
-  }, [span.startMs, span.endMs]);
+  }, [span.startMs, span.endMs, windowMode]);
 
   const dayLabelStep = plotW < 640 ? 2 : 1;
+  const formatTick = windowMode === 'session' ? formatAxisHour : formatAxisDay;
 
   // De-overlap reset annotations horizontally and place cleanly above the reset peak.
   const visibleResetLabels = useMemo(() => {
@@ -478,7 +569,9 @@ function PoolProviderCard({
       ? formatDayTime(projection.poolEmptyAtMs)
       : projection.effectiveBurnPerHour <= 0.01
         ? 'No burn'
-        : `Not by ${formatShortDate(span.endMs - DAY_MS)}`;
+        : windowMode === 'session'
+          ? `Not by ${formatDayTime(span.endMs)}`
+          : `Not by ${formatShortDate(span.endMs - DAY_MS)}`;
 
   const firstEmptyText =
     projection.firstEmptyAtMs !== null && projection.firstEmptyAtMs > now
@@ -541,7 +634,9 @@ function PoolProviderCard({
           </div>
           <div className={styles.statItem}>
             <span className={styles.statLabel}>{burnLabel}</span>
-            <span className={styles.statValue}>{projection.effectiveBurnPerHour.toFixed(1)}%/h</span>
+            <span className={styles.statValue}>
+              {projection.effectiveBurnPerHour.toFixed(1)}%/h
+            </span>
           </div>
         </div>
       </div>
@@ -582,19 +677,8 @@ function PoolProviderCard({
             const y = yOf(val);
             return (
               <g key={frac}>
-                <line
-                  x1={PAD_L}
-                  x2={chartW - PAD_R}
-                  y1={y}
-                  y2={y}
-                  className={styles.gridLine}
-                />
-                <text
-                  x={PAD_L - 10}
-                  y={y + 3.5}
-                  textAnchor="end"
-                  className={styles.axisTickText}
-                >
+                <line x1={PAD_L} x2={chartW - PAD_R} y1={y} y2={y} className={styles.gridLine} />
+                <text x={PAD_L - 10} y={y + 3.5} textAnchor="end" className={styles.axisTickText}>
                   {viewMode === 'remaining' ? `${val}%` : `${val}/h`}
                 </text>
               </g>
@@ -609,13 +693,8 @@ function PoolProviderCard({
             return (
               <g key={dayMs}>
                 {showLabel && (
-                  <text
-                    x={x}
-                    y={CHART_H - 7}
-                    textAnchor="middle"
-                    className={styles.axisTickText}
-                  >
-                    {formatAxisDay(dayMs)}
+                  <text x={x} y={CHART_H - 7} textAnchor="middle" className={styles.axisTickText}>
+                    {formatTick(dayMs)}
                   </text>
                 )}
               </g>
@@ -692,7 +771,8 @@ function PoolProviderCard({
           {viewMode === 'remaining' &&
             projection.poolEmptyAtMs !== null &&
             projection.poolEmptyAtMs >= span.startMs &&
-            projection.poolEmptyAtMs <= span.endMs && (() => {
+            projection.poolEmptyAtMs <= span.endMs &&
+            (() => {
               const ex = xOf(projection.poolEmptyAtMs);
               const alignEnd = ex > chartW - PAD_R - 130;
               return (
