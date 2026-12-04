@@ -43,6 +43,18 @@ const claudePrice = (input: number, output: number, cacheRead = input / 10): Mod
   cacheWrite: input * 1.25,
 });
 
+const apiPrice = (
+  input: number,
+  output: number,
+  cacheRead: number,
+  cacheWrite = input
+): ModelPrice => ({
+  input,
+  output,
+  cacheRead,
+  cacheWrite,
+});
+
 /**
  * API list prices, used to estimate what subscription traffic would cost on the API.
  * Matched by model-name prefix, longest first. Models without a price show no cost.
@@ -65,6 +77,31 @@ const MODEL_PRICES: Array<[prefix: string, price: ModelPrice]> = [
   ['claude-sonnet-4', claudePrice(3, 15)],
   ['claude-haiku-5-5', claudePrice(0.1, 0.5)],
   ['claude-haiku-4-5', claudePrice(1, 5)],
+  // Gemini / Antigravity
+  ['gemini-4-argon', apiPrice(4, 20, 0.2)],
+  ['gemini-4-carbon', apiPrice(4, 20, 0.2)],
+  ['gemini-4-neon', apiPrice(3, 15, 0.15)],
+  ['gemini-4-hydrogen', apiPrice(1.5, 7.5, 0.075)],
+  ['gemini-2.5-pro', apiPrice(1.25, 10, 0.125)],
+  ['gemini-2.5-flash', apiPrice(0.3, 2.5, 0.03)],
+  // xAI Grok
+  ['grok-4.7', apiPrice(2, 6, 0.5)],
+  ['grok-4.6', apiPrice(2, 6, 0.5)],
+  ['grok-4.5', apiPrice(2, 6, 0.3)],
+  ['grok-4.3', apiPrice(1.25, 2.5, 0.2)],
+  // OpenAI / Codex
+  ['gpt-5.6-sol-disc', apiPrice(4, 20, 0.4, 5)],
+  ['gpt-5.6-terra', apiPrice(2, 12, 0.2, 2.5)],
+  ['gpt-5.6-luna', apiPrice(0.2, 1.2, 0.02, 0.25)],
+  ['gpt-5.5', apiPrice(5, 30, 0.5)],
+  ['gpt-5.4-mini', apiPrice(0.75, 4.5, 0.075)],
+  ['gpt-5.4-nano', apiPrice(0.2, 1.25, 0.02)],
+  ['gpt-5.4', apiPrice(2.5, 15, 0.25)],
+  ['gpt-5.3-codex', apiPrice(1.75, 14, 0.175)],
+  ['gpt-5.2-codex', apiPrice(1.75, 14, 0.175)],
+  ['gpt-5.1-codex', apiPrice(1.25, 10, 0.125)],
+  ['gpt-5-codex', apiPrice(1.25, 10, 0.125)],
+  ['gpt-5', apiPrice(1.25, 10, 0.125)],
 ];
 
 const SORTED_PRICES = [...MODEL_PRICES].sort((a, b) => b[0].length - a[0].length);

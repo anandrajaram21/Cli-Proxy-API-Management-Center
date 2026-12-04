@@ -53,7 +53,10 @@ describe('pricing', () => {
     expect(priceForModel('claude-opus-5')?.input).toBe(5);
     expect(priceForModel('anthropic/claude-sonnet-5-5')?.cacheRead).toBe(0.1);
     expect(priceForModel('claude-haiku-4-5-20251001')?.output).toBe(5);
-    expect(priceForModel('gemini-4-neon')).toBeNull();
+    expect(priceForModel('gemini-4-neon-high')?.input).toBe(3);
+    expect(priceForModel('grok-4.6-build')?.output).toBe(6);
+    expect(priceForModel('gpt-5.4-mini')?.input).toBe(0.75);
+    expect(priceForModel('unpriced-custom-model')).toBeNull();
   });
 
   test('costs each token bucket at its own rate', () => {
@@ -87,7 +90,7 @@ describe('buildUsageOverview', () => {
           row({
             t: 2 * DAY,
             provider: 'antigravity',
-            model: 'gemini-4-neon',
+            model: 'unpriced-custom-model',
             uncached: 10,
             total: 10,
           }),
@@ -102,7 +105,7 @@ describe('buildUsageOverview', () => {
     expect(overview.providers[0].sessions).toBe(2);
     expect(overview.providers[1].hasUnpriced).toBe(true);
     expect(overview.models[1].cost).toBeNull();
-    expect(overview.unpricedModels).toEqual(['gemini-4-neon']);
+    expect(overview.unpricedModels).toEqual(['unpriced-custom-model']);
     expect(overview.series.tokens.map((p) => p.values.claude ?? 0)).toEqual([150, 0, 1000]);
     expect(overview.series.tokens[2].values.antigravity).toBe(10);
     expect(overview.cacheSavings).toBeCloseTo((1000 * (4 - 0.2)) / 1_000_000, 10);
